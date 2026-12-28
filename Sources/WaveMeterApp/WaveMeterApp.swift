@@ -1,0 +1,156 @@
+import AppKit
+import SwiftUI
+import WaveMeterCore
+
+@main
+enum WaveMeterEntry {
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        app.setActivationPolicy(.regular)
+        app.run()
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private var window: NSWindow?
+    private var viewModel: WaveMeterViewModel?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let vm = WaveMeterViewModel()
+        self.viewModel = vm
+
+        let contentView = ContentView(viewModel: vm)
+        let hostingView = NSHostingView(rootView: contentView)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 920, height: 500),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "WaveMeter"
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .visible
+        window.isMovableByWindowBackground = true
+        window.backgroundColor = NSColor(red: 0.065, green: 0.072, blue: 0.088, alpha: 1.0)
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.minSize = NSSize(width: 720, height: 360)
+        window.contentView = hostingView
+        window.delegate = self
+        window.center()
+        window.setFrameAutosaveName("WaveMeterMainWindow")
+
+        vm.onAlwaysOnTopChanged = { [weak window] floating in
+            window?.level = floating ? .floating : .normal
+        }
+
+        self.window = window
+        setupMenus()
+
+        window.makeKeyAndOrderFront(nil)
+        vm.attachDisplayLink(to: window)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func windowDidChangeScreen(_ notification: Notification) {
+        guard let window else { return }
+        viewModel?.attachDisplayLink(to: window)
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        guard let window else { return }
+        let isVisible = window.occlusionState.contains(.visible) && !window.isMiniaturized
+        viewModel?.setWindowVisible(isVisible)
+    }
+
+    func windowWillMiniaturize(_ notification: Notification) {
+        viewModel?.setWindowVisible(false)
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        viewModel?.setWindowVisible(true)
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+
+    // MARK: - Native Menu Bar & Keyboard Shortcuts
+
+    private func setupMenus() {
+        let mainMenu = NSMenu()
+
+        // App menu
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "About WaveMeter", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Hide WaveMeter", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Quit WaveMeter", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        // Meter / Controls menu
+        let meterMenuItem = NSMenuItem()
+        let meterMenu = NSMenu(title: "Meter")
+
+        let freezeItem = NSMenuItem(title: "Freeze / Resume Waveform", action: #selector(toggleFreeze), keyEquivalent: " ")
+        freezeItem.keyEquivalentModifierMask = []
+        freezeItem.target = self
+        meterMenu.addItem(freezeItem)
+
+        let resetItem = NSMenuItem(title: "Reset Peak Hold & Clip", action: #selector(resetPeaks), keyEquivalent: "r")
+        resetItem.keyEquivalentModifierMask = []
+        resetItem.target = self
+        meterMenu.addItem(resetItem)
+
+        let clearItem = NSMenuItem(title: "Clear Waveform History", action: #selector(clearWaveform), keyEquivalent: "k")
+        clearItem.target = self
+        meterMenu.addItem(clearItem)
+
+        meterMenu.addItem(.separator())
+
+        let mode1 = NSMenuItem(title: "Waveform Mode", action: #selector(selectMirroredMode), keyEquivalent: "1")
+        mode1.target = self
+        meterMenu.addItem(mode1)
+
+        let mode2 = NSMenuItem(title: "Stereo L/R Mode", action: #selector(selectStereoMode), keyEquivalent: "2")
+        mode2.target = self
+        meterMenu.addItem(mode2)
+
+        let mode3 = NSMenuItem(title: "Oscilloscope Mode", action: #selector(selectScopeMode), keyEquivalent: "3")
+        mode3.target = self
+        meterMenu.addItem(mode3)
+
+        meterMenu.addItem(.separator())
+
+        let floatItem = NSMenuItem(title: "Always on Top", action: #selector(toggleAlwaysOnTop), keyEquivalent: "t")
+        floatItem.target = self
+        meterMenu.addItem(floatItem)
+
+        meterMenuItem.submenu = meterMenu
+        mainMenu.addItem(meterMenuItem)
+
+        // Window menu
+        let windowMenuItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenuItem.submenu = windowMenu
+        mainMenu.addItem(windowMenuItem)
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    @objc private func toggleFreeze() { viewModel?.toggleFreeze() }
+    @objc private func resetPeaks() { viewModel?.resetPeaksAndClips() }
+    @objc private func clearWaveform() { viewModel?.clearWaveform() }
+    @objc private func toggleAlwaysOnTop() { viewModel?.toggleAlwaysOnTop() }
+    @objc private func selectMirroredMode() { viewModel?.displayMode = .mirrored }
+    @objc private func selectStereoMode() { viewModel?.displayMode = .stereoSplit }
+    @objc private func selectScopeMode() { viewModel?.displayMode = .oscilloscope }
+}
