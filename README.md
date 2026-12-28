@@ -2,6 +2,8 @@
 
 Aplikasi native macOS (Swift + SwiftUI + Metal GPU + CoreAudio) untuk memantau **Audio Level Meter**, **LUFS (ITU-R BS.1770-4)**, dan **Real-Time Waveform** secara presisi dan hemat CPU pada 60 FPS VSync.
 
+![WaveMeter Screenshot](assets/screenshot.png)
+
 ## Fitur Utama
 
 - **System Audio Capture (macOS 14.2+)** via CoreAudio Process Tap — langsung menangkap audio dari Mac secara *bit-exact* (tanpa BlackHole dan tanpa ASRC tambahan pada tap-only aggregate device).

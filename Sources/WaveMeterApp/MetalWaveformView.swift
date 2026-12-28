@@ -389,6 +389,109 @@ final class MetalWaveformNSView: NSView {
         }
     }
 
+    /// Renders the exact current Metal GPU frame (grid + waveform/scope + 4x MSAA) to a readable CGImage for screenshots.
+    func renderToCGImage() -> CGImage? {
+        guard let device,
+              let commandQueue,
+              let solidPipeline,
+              let gradientPipeline,
+              !vertexBuffers.isEmpty,
+              bounds.width > 10, bounds.height > 10 else {
+            return nil
+        }
+
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let pw = max(1, Int((bounds.width * scale).rounded()))
+        let ph = max(1, Int((bounds.height * scale).rounded()))
+
+        let resolveDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm,
+            width: pw,
+            height: ph,
+            mipmapped: false
+        )
+        resolveDesc.usage = [.renderTarget, .shaderRead]
+        resolveDesc.storageMode = .shared
+
+        let msaaDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm,
+            width: pw,
+            height: ph,
+            mipmapped: false
+        )
+        msaaDesc.textureType = .type2DMultisample
+        msaaDesc.sampleCount = sampleCount
+        msaaDesc.usage = .renderTarget
+        msaaDesc.storageMode = supportsMemorylessMSAA ? .memoryless : .private
+
+        guard let resolveTex = device.makeTexture(descriptor: resolveDesc),
+              let tempMSAA = device.makeTexture(descriptor: msaaDesc),
+              let commandBuffer = commandQueue.makeCommandBuffer() else {
+            return nil
+        }
+
+        rebuildGridBufferIfNeeded()
+
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = tempMSAA
+        pass.colorAttachments[0].resolveTexture = resolveTex
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .multisampleResolve
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.045, green: 0.052, blue: 0.066, alpha: 1.0)
+
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else {
+            return nil
+        }
+
+        if let gridBuffer, gridVertexCount > 0 {
+            encoder.setRenderPipelineState(solidPipeline)
+            encoder.setVertexBuffer(gridBuffer, offset: 0, index: 0)
+            encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: gridVertexCount)
+        }
+
+        let buffer = vertexBuffers[currentBufferIndex]
+        currentBufferIndex = (currentBufferIndex + 1) % vertexBuffers.count
+        let ptr = buffer.contents().bindMemory(to: WaveVertex.self, capacity: maxVertices)
+        var cursor = 0
+
+        switch displayMode {
+        case .mirrored:
+            encodeMirrored(encoder: encoder, buffer: buffer, ptr: ptr, cursor: &cursor, gradientPipeline: gradientPipeline, solidPipeline: solidPipeline)
+        case .stereoSplit:
+            encodeStereoSplit(encoder: encoder, buffer: buffer, ptr: ptr, cursor: &cursor, solidPipeline: solidPipeline)
+        case .oscilloscope:
+            encodeOscilloscope(encoder: encoder, buffer: buffer, ptr: ptr, cursor: &cursor, solidPipeline: solidPipeline)
+        }
+
+        encoder.endEncoding()
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+
+        let bytesPerRow = pw * 4
+        var pixelData = Data(count: bytesPerRow * ph)
+        pixelData.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            resolveTex.getBytes(base, bytesPerRow: bytesPerRow, from: MTLRegionMake2D(0, 0, pw, ph), mipmapLevel: 0)
+        }
+
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue)
+        guard let provider = CGDataProvider(data: pixelData as CFData) else { return nil }
+        return CGImage(
+            width: pw,
+            height: ph,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )
+    }
+
     // MARK: - Helpers
 
     private func premul(_ rgb: (CGFloat, CGFloat, CGFloat), alpha: Float) -> SIMD4<Float> {

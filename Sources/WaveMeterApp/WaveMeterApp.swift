@@ -53,6 +53,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.makeKeyAndOrderFront(nil)
         vm.attachDisplayLink(to: window)
         NSApp.activate(ignoringOtherApps: true)
+
+        // Optional headless-friendly demo screenshot mode: WaveMeter --capture-demo <output.png>
+        let args = CommandLine.arguments
+        if let idx = args.firstIndex(of: "--capture-demo"), idx + 1 < args.count {
+            let outputPath = args[idx + 1]
+            vm.selectSource(.testSignal)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5.2) { [weak self] in
+                self?.captureWindowScreenshot(to: outputPath)
+                NSApp.terminate(nil)
+            }
+        }
+    }
+
+    private func captureWindowScreenshot(to path: String) {
+        guard let window,
+              let vm = viewModel,
+              let targetView = window.contentView?.superview ?? window.contentView else {
+            return
+        }
+
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+
+        let bounds = targetView.bounds
+        let scale = window.backingScaleFactor
+        let pixelW = Int((bounds.width * scale).rounded())
+        let pixelH = Int((bounds.height * scale).rounded())
+        guard pixelW > 0, pixelH > 0 else { return }
+
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pixelW,
+            pixelsHigh: pixelH,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else { return }
+        rep.size = bounds.size
+
+        // 1. Capture crisp macOS window chrome, toolbar, labels, badges, GPU CALayer stereo meters & telemetry
+        targetView.cacheDisplay(in: bounds, to: rep)
+
+        // 2. Composite real Metal GPU rendered waveform (grid + Chaikin waveform + RMS core) into its exact rect
+        if let metalView = vm.renderController.waveformView,
+           let metalCG = metalView.renderToCGImage(),
+           let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+            let metalRect = metalView.convert(metalView.bounds, to: targetView)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = ctx
+            let cg = ctx.cgContext
+            cg.saveGState()
+            let clipPath = CGPath(roundedRect: metalRect, cornerWidth: 10, cornerHeight: 10, transform: nil)
+            cg.addPath(clipPath)
+            cg.clip()
+            // Lighten blend preserves crisp static labels & badges while compositing the exact Metal waveform
+            cg.setBlendMode(.lighten)
+            cg.draw(metalCG, in: metalRect)
+            cg.restoreGState()
+            NSGraphicsContext.restoreGraphicsState()
+            print("Captured Metal frame: \(metalCG.width)x\(metalCG.height)")
+        } else {
+            fputs("Warning: renderToCGImage returned nil\n", stderr)
+        }
+
+        if let png = rep.representation(using: .png, properties: [:]) {
+            let url = URL(fileURLWithPath: path)
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? png.write(to: url)
+        }
     }
 
     func windowDidChangeScreen(_ notification: Notification) {
