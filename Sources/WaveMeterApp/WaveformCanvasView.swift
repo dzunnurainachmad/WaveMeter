@@ -148,24 +148,51 @@ private struct WaveformStaticLabelsView: View, Equatable {
             guard size.width > 10, size.height > 10 else { return }
             let w = size.width
             let h = size.height
+            let g = gainScale.rawValue
+            let zeroColor = theme.clipColor.opacity(0.88)
+
+            // Maps Metal NDC Y (+1 = top, -1 = bottom) to SwiftUI Y (0 = top, h = bottom)
+            func ndcToY(_ ndcY: Double) -> CGFloat {
+                h * CGFloat((1.0 - ndcY) * 0.5)
+            }
 
             switch displayMode {
             case .mirrored:
-                let midY = h * 0.5
-                let maxAmp = h * 0.44
-                let guides: [(Double, String)] = [(1.0, "0 dB"), (0.501, "-6 dB"), (0.251, "-12 dB")]
-                for (lin, label) in guides {
-                    let dy = maxAmp * CGFloat(min(1.0, lin * gainScale.rawValue))
-                    drawLabel(in: &context, text: label, at: CGPoint(x: w - 42, y: midY - dy - 12), color: StudioPalette.textMuted)
+                let maxAmp = 0.88
+                if g <= 1.01 {
+                    drawLabel(in: &context, text: "0 dB", at: CGPoint(x: w - 34, y: ndcToY(maxAmp) - 13), color: zeroColor)
+                }
+                if 0.501 * g <= 1.02 {
+                    let y = ndcToY(min(1.0, 0.501 * g) * maxAmp)
+                    drawLabel(in: &context, text: "-6 dB", at: CGPoint(x: w - 38, y: y - 12), color: StudioPalette.textMuted)
+                }
+                if 0.251 * g <= 1.02 {
+                    let y = ndcToY(min(1.0, 0.251 * g) * maxAmp)
+                    drawLabel(in: &context, text: "-12 dB", at: CGPoint(x: w - 42, y: y - 12), color: StudioPalette.textMuted)
                 }
                 drawTimeLabels(in: &context, size: size)
 
             case .stereoSplit:
+                let maxAmp = 0.42
                 drawLabel(in: &context, text: "L", at: CGPoint(x: 12, y: 36), color: theme.primaryColor)
                 drawLabel(in: &context, text: "R", at: CGPoint(x: 12, y: h * 0.5 + 10), color: theme.secondaryColor)
+
+                if g <= 1.01 {
+                    // 0 dB headroom ceiling labels for both Left and Right channels
+                    drawLabel(in: &context, text: "0 dB", at: CGPoint(x: w - 34, y: max(2, ndcToY(0.5 + maxAmp) - 12)), color: zeroColor)
+                    drawLabel(in: &context, text: "0 dB", at: CGPoint(x: w - 34, y: ndcToY(-0.5 + maxAmp) - 12), color: zeroColor)
+                }
+                if 0.501 * g <= 1.02 {
+                    let dy = min(1.0, 0.501 * g) * maxAmp
+                    drawLabel(in: &context, text: "-6 dB", at: CGPoint(x: w - 38, y: ndcToY(0.5 + dy) - 12), color: StudioPalette.textMuted)
+                    drawLabel(in: &context, text: "-6 dB", at: CGPoint(x: w - 38, y: ndcToY(-0.5 + dy) - 12), color: StudioPalette.textMuted)
+                }
                 drawTimeLabels(in: &context, size: size)
 
             case .oscilloscope:
+                if g <= 1.01 {
+                    drawLabel(in: &context, text: "0 dB", at: CGPoint(x: w - 34, y: ndcToY(0.86) - 13), color: zeroColor)
+                }
                 drawLabel(in: &context, text: "TRIG ↗ 0.0", at: CGPoint(x: w - 74, y: h - 18), color: StudioPalette.textMuted)
             }
         }

@@ -131,9 +131,11 @@ final class MetalWaveformNSView: NSView {
     private var vertexBuffers: [MTLBuffer] = []
     private var currentBufferIndex = 0
 
-    // Static GPU gridline buffer (rebuilt ONLY when mode or gain changes)
+    // Static GPU gridline buffers (rebuilt ONLY when mode or gain changes)
     private var gridBuffer: MTLBuffer?
     private var gridVertexCount: Int = 0
+    private var ceilingBuffer: MTLBuffer?
+    private var ceilingVertexCount: Int = 0
     private var gridDirty: Bool = true
 
     // Pre-allocated CPU scratch buffers for smooth Chaikin subdivision
@@ -235,6 +237,7 @@ final class MetalWaveformNSView: NSView {
                 }
             }
             gridBuffer = device.makeBuffer(length: 128 * MemoryLayout<WaveVertex>.stride, options: .storageModeShared)
+            ceilingBuffer = device.makeBuffer(length: 32 * MemoryLayout<WaveVertex>.stride, options: .storageModeShared)
         } catch {
             return
         }
@@ -271,12 +274,17 @@ final class MetalWaveformNSView: NSView {
     }
 
     private func rebuildGridBufferIfNeeded() {
-        guard gridDirty, let gridBuffer else { return }
+        guard gridDirty, let gridBuffer, let ceilingBuffer else { return }
         gridDirty = false
         let ptr = gridBuffer.contents().bindMemory(to: WaveVertex.self, capacity: 128)
+        let ceilPtr = ceilingBuffer.contents().bindMemory(to: WaveVertex.self, capacity: 32)
         var c = 0
-        let dim = SIMD4<Float>(0.065, 0.065, 0.065, 0.065)
-        let axis = SIMD4<Float>(0.16, 0.16, 0.16, 0.16)
+        var cc = 0
+        let dim = SIMD4<Float>(0.075, 0.075, 0.075, 0.075)
+        let midGuide = SIMD4<Float>(0.11, 0.11, 0.11, 0.11)
+        let axis = SIMD4<Float>(0.18, 0.18, 0.18, 0.18)
+        // Clear studio coral-red 0 dBFS headroom ceiling line (premultiplied RGBA)
+        let ceilingRed = premul((1.00, 0.28, 0.32), alpha: 0.48)
 
         func addLine(_ x0: Float, _ y0: Float, _ x1: Float, _ y1: Float, _ color: SIMD4<Float>) {
             guard c + 2 <= 128 else { return }
@@ -285,6 +293,15 @@ final class MetalWaveformNSView: NSView {
             c += 2
         }
 
+        func addCeilingLine(_ y: Float) {
+            guard cc + 2 <= 32 else { return }
+            ceilPtr[cc] = WaveVertex(position: SIMD2<Float>(-1.0, y), color: ceilingRed)
+            ceilPtr[cc + 1] = WaveVertex(position: SIMD2<Float>(1.0, y), color: ceilingRed)
+            cc += 2
+        }
+
+        let g = Float(gainScale.rawValue)
+
         switch displayMode {
         case .mirrored:
             for i in 1..<4 {
@@ -292,12 +309,25 @@ final class MetalWaveformNSView: NSView {
                 addLine(x, -1.0, x, 1.0, dim)
             }
             addLine(-1.0, 0.0, 1.0, 0.0, axis)
-            let guides: [Float] = [1.0, 0.501, 0.251]
-            let g = Float(gainScale.rawValue)
-            for lin in guides {
-                let y = min(1.0, lin * g) * 0.88
-                addLine(-1.0, y, 1.0, y, dim)
-                addLine(-1.0, -y, 1.0, -y, dim)
+
+            let maxAmp: Float = 0.88
+            // 0 dBFS ceiling lines (visible at 1x gain)
+            if g <= 1.01 {
+                addCeilingLine(maxAmp)
+                addCeilingLine(-maxAmp)
+            }
+            // -6 dB (0.501) and -12 dB (0.251) reference guides
+            let y6 = 0.501 * g
+            if y6 <= 1.02 {
+                let ny = min(1.0, y6) * maxAmp
+                addLine(-1.0, ny, 1.0, ny, midGuide)
+                addLine(-1.0, -ny, 1.0, -ny, midGuide)
+            }
+            let y12 = 0.251 * g
+            if y12 <= 1.02 {
+                let ny = min(1.0, y12) * maxAmp
+                addLine(-1.0, ny, 1.0, ny, dim)
+                addLine(-1.0, -ny, 1.0, -ny, dim)
             }
 
         case .stereoSplit:
@@ -306,13 +336,26 @@ final class MetalWaveformNSView: NSView {
                 addLine(x, -1.0, x, 1.0, dim)
             }
             addLine(-1.0, 0.0, 1.0, 0.0, axis)
-            addLine(-1.0, 0.5, 1.0, 0.5, dim)
-            addLine(-1.0, -0.5, 1.0, -0.5, dim)
-            let q: Float = 0.21
-            addLine(-1.0, 0.5 + q, 1.0, 0.5 + q, dim)
-            addLine(-1.0, 0.5 - q, 1.0, 0.5 - q, dim)
-            addLine(-1.0, -0.5 + q, 1.0, -0.5 + q, dim)
-            addLine(-1.0, -0.5 - q, 1.0, -0.5 - q, dim)
+            addLine(-1.0, 0.5, 1.0, 0.5, axis)
+            addLine(-1.0, -0.5, 1.0, -0.5, axis)
+
+            let maxAmp: Float = 0.42
+            // 0 dBFS ceiling lines for BOTH Left (+0.5 ± 0.42) and Right (-0.5 ± 0.42)
+            if g <= 1.01 {
+                addCeilingLine(0.5 + maxAmp)
+                addCeilingLine(0.5 - maxAmp)
+                addCeilingLine(-0.5 + maxAmp)
+                addCeilingLine(-0.5 - maxAmp)
+            }
+            // -6 dB reference guides for BOTH L and R
+            let y6 = 0.501 * g
+            if y6 <= 1.02 {
+                let dy = min(1.0, y6) * maxAmp
+                addLine(-1.0, 0.5 + dy, 1.0, 0.5 + dy, midGuide)
+                addLine(-1.0, 0.5 - dy, 1.0, 0.5 - dy, midGuide)
+                addLine(-1.0, -0.5 + dy, 1.0, -0.5 + dy, midGuide)
+                addLine(-1.0, -0.5 - dy, 1.0, -0.5 - dy, midGuide)
+            }
 
         case .oscilloscope:
             for i in 1..<8 {
@@ -323,8 +366,13 @@ final class MetalWaveformNSView: NSView {
                 let y = -1.0 + 2.0 * Float(j) / 6.0
                 addLine(-1.0, y, 1.0, y, j == 3 ? axis : dim)
             }
+            if g <= 1.01 {
+                addCeilingLine(0.86)
+                addCeilingLine(-0.86)
+            }
         }
         gridVertexCount = c
+        ceilingVertexCount = cc
     }
 
     /// Directly encodes and submits one GPU frame synced to the CADisplayLink VSync.
@@ -381,6 +429,13 @@ final class MetalWaveformNSView: NSView {
                 encodeStereoSplit(encoder: encoder, buffer: buffer, ptr: ptr, cursor: &cursor, solidPipeline: solidPipeline)
             case .oscilloscope:
                 encodeOscilloscope(encoder: encoder, buffer: buffer, ptr: ptr, cursor: &cursor, solidPipeline: solidPipeline)
+            }
+
+            // 3. Draw 0 dBFS ceiling reference lines ON TOP of waveform so headroom is always crystal clear
+            if let ceilingBuffer, ceilingVertexCount > 0 {
+                encoder.setRenderPipelineState(solidPipeline)
+                encoder.setVertexBuffer(ceilingBuffer, offset: 0, index: 0)
+                encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: ceilingVertexCount)
             }
 
             encoder.endEncoding()
@@ -461,6 +516,12 @@ final class MetalWaveformNSView: NSView {
             encodeStereoSplit(encoder: encoder, buffer: buffer, ptr: ptr, cursor: &cursor, solidPipeline: solidPipeline)
         case .oscilloscope:
             encodeOscilloscope(encoder: encoder, buffer: buffer, ptr: ptr, cursor: &cursor, solidPipeline: solidPipeline)
+        }
+
+        if let ceilingBuffer, ceilingVertexCount > 0 {
+            encoder.setRenderPipelineState(solidPipeline)
+            encoder.setVertexBuffer(ceilingBuffer, offset: 0, index: 0)
+            encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: ceilingVertexCount)
         }
 
         encoder.endEncoding()
