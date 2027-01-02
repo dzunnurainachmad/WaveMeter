@@ -219,9 +219,10 @@ final class AudioMeterProcessorTests: XCTestCase {
 
         processor.processStereoArrays(left: left, right: right)
         let snap = processor.snapshot()
-        XCTAssertEqual(snap.momentaryLUFS, -23.0, accuracy: 0.15)
-        XCTAssertEqual(snap.shortTermLUFS, -23.0, accuracy: 0.15)
-        XCTAssertEqual(snap.integratedLUFS, -23.0, accuracy: 0.15)
+        // Exact ITU-R BS.1770-4 / libebur128 / LUFSBar parity (±0.05 LU)
+        XCTAssertEqual(snap.momentaryLUFS, -23.0, accuracy: 0.05)
+        XCTAssertEqual(snap.shortTermLUFS, -23.0, accuracy: 0.05)
+        XCTAssertEqual(snap.integratedLUFS, -23.0, accuracy: 0.05)
 
         // Reset peaks & clips also resets Integrated LUFS
         processor.resetPeaksAndClips()
@@ -318,5 +319,53 @@ final class AudioMeterProcessorTests: XCTestCase {
         let afterOverload = processor.snapshot()
         XCTAssertFalse(afterOverload.left.clipped)
         XCTAssertTrue(afterOverload.right.clipped)
+    }
+
+    func testMultiChannelInterleavedRoutingUnityAndPair() {
+        // Simulate a 6-channel audio interface (e.g. Audient iD14):
+        // Out 1-2 has 0.10 / -0.10, Out 3-4 has 0.50 / -0.25, Out 5-6 is silent.
+        let frames = 64
+        var sixCh = [Float](repeating: 0, count: frames * 6)
+        for f in 0..<frames {
+            let base = f * 6
+            sixCh[base + 0] = 0.10
+            sixCh[base + 1] = -0.10
+            sixCh[base + 2] = 0.50
+            sixCh[base + 3] = -0.25
+        }
+
+        // 1. All pairs unity sum: L = 0.10 + 0.50 = 0.60, R = -0.10 + -0.25 = -0.35
+        let ringAll = StereoAudioRingBuffer(minimumCapacity: 1024)
+        sixCh.withUnsafeBufferPointer { ptr in
+            ringAll.writeInterleaved(ptr.baseAddress!, frameCount: frames, strideChannels: 6, routing: .allPairsUnity)
+        }
+        var drainedAllL: [Float] = []
+        var drainedAllR: [Float] = []
+        ringAll.drain { l, r, n in
+            for i in 0..<n {
+                drainedAllL.append(l[i])
+                drainedAllR.append(r[i])
+            }
+        }
+        XCTAssertEqual(drainedAllL.count, frames)
+        XCTAssertEqual(drainedAllL[0], 0.60, accuracy: 0.0001)
+        XCTAssertEqual(drainedAllR[0], -0.35, accuracy: 0.0001)
+
+        // 2. Isolated Out 3-4 stereo pair (leftIndex: 2): L = 0.50, R = -0.25
+        let ringPair = StereoAudioRingBuffer(minimumCapacity: 1024)
+        sixCh.withUnsafeBufferPointer { ptr in
+            ringPair.writeInterleaved(ptr.baseAddress!, frameCount: frames, strideChannels: 6, routing: .stereoPair(leftIndex: 2))
+        }
+        var drainedPairL: [Float] = []
+        var drainedPairR: [Float] = []
+        ringPair.drain { l, r, n in
+            for i in 0..<n {
+                drainedPairL.append(l[i])
+                drainedPairR.append(r[i])
+            }
+        }
+        XCTAssertEqual(drainedPairL.count, frames)
+        XCTAssertEqual(drainedPairL[0], 0.50, accuracy: 0.0001)
+        XCTAssertEqual(drainedPairR[0], -0.25, accuracy: 0.0001)
     }
 }

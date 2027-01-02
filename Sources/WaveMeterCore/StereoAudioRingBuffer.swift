@@ -44,8 +44,14 @@ public final class StereoAudioRingBuffer: @unchecked Sendable {
         }
     }
 
-    /// Producer (CoreAudio IOProc): writes interleaved Float32 frames without holding any lock during sample copy.
-    public func writeInterleaved(_ samples: UnsafePointer<Float>, frameCount: Int, strideChannels: Int) {
+    /// Producer (CoreAudio IOProc): writes interleaved Float32 frames (2ch or multi-channel e.g. 6ch interface)
+    /// without holding any lock during sample copy, applying StereoChannelRouting at exact 0.0 dB unity gain.
+    public func writeInterleaved(
+        _ samples: UnsafePointer<Float>,
+        frameCount: Int,
+        strideChannels: Int,
+        routing: StereoChannelRouting = .allPairsUnity
+    ) {
         guard frameCount > 0, strideChannels > 0 else { return }
 
         let (startWrite, availableSpace) = indexLock.withLock { idx -> (UInt64, Int) in
@@ -57,21 +63,55 @@ public final class StereoAudioRingBuffer: @unchecked Sendable {
         guard toWrite > 0 else { return }
 
         var w = Int(startWrite & UInt64(mask))
-        let isMono = (strideChannels == 1)
 
-        if isMono {
+        if strideChannels == 1 {
             for f in 0..<toWrite {
                 let v = samples[f]
                 bufferL[w] = v
                 bufferR[w] = v
                 w = (w + 1) & mask
             }
-        } else {
+        } else if strideChannels == 2 {
             for f in 0..<toWrite {
-                let base = f * strideChannels
+                let base = f &* 2
                 bufferL[w] = samples[base]
-                bufferR[w] = samples[base + 1]
+                bufferR[w] = samples[base &+ 1]
                 w = (w + 1) & mask
+            }
+        } else {
+            let pairLeftIndex: Int
+            let sumAllPairs: Bool
+            switch routing {
+            case .allPairsUnity:
+                pairLeftIndex = 0
+                sumAllPairs = true
+            case .stereoPair(let leftIdx):
+                pairLeftIndex = (leftIdx + 1 < strideChannels) ? leftIdx : 0
+                sumAllPairs = false
+            }
+
+            if sumAllPairs {
+                for f in 0..<toWrite {
+                    let base = f &* strideChannels
+                    var l = samples[base]
+                    var r = samples[base &+ 1]
+                    var c = 2
+                    while c &+ 1 < strideChannels {
+                        l += samples[base &+ c]
+                        r += samples[base &+ c &+ 1]
+                        c &+= 2
+                    }
+                    bufferL[w] = l
+                    bufferR[w] = r
+                    w = (w + 1) & mask
+                }
+            } else {
+                for f in 0..<toWrite {
+                    let base = f &* strideChannels
+                    bufferL[w] = samples[base &+ pairLeftIndex]
+                    bufferR[w] = samples[base &+ pairLeftIndex &+ 1]
+                    w = (w + 1) & mask
+                }
             }
         }
 

@@ -6,7 +6,7 @@ Aplikasi native macOS (Swift + SwiftUI + Metal GPU + CoreAudio) untuk memantau *
 
 ## Fitur Utama
 
-- **System Audio Capture (macOS 14.2+)** via CoreAudio Process Tap — langsung menangkap audio dari Mac secara *bit-exact* (tanpa BlackHole dan tanpa ASRC tambahan pada tap-only aggregate device).
+- **System Audio Capture (macOS 14.2+)** via CoreAudio Process Tap — langsung menangkap audio dari Mac secara *bit-exact* (tanpa BlackHole). Pada audio interface multi-channel (> 2 output, mis. Audient iD14 6ch), otomatis melakukan native device-stream tap di **0.0 dB unity** tanpa atenuasi downmix `-6 dB` dan dilengkapi pemilih routing pasangan channel (`All`, `1–2`, `3–4`, dst.).
 - **Hardware & Virtual Input Support** — mendukung mikrofon internal, USB audio interface, maupun perangkat virtual (seperti BlackHole).
 - **Demo Test Signal** — generator sinyal stereo bawaan untuk uji visualisasi & kalibrasi kapan saja.
 - **Metal GPU Renderer (60 FPS VSync + 4× MSAA)**:
@@ -26,7 +26,7 @@ Aplikasi native macOS (Swift + SwiftUI + Metal GPU + CoreAudio) untuk memantau *
 ## Build & Jalankan
 
 ```bash
-# Jalankan 12 unit test DSP
+# Jalankan 13 unit test DSP
 swift test
 
 # Build macOS .app bundle

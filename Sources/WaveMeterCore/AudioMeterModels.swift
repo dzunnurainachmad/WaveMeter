@@ -184,6 +184,39 @@ public enum WaveformGainScale: Double, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// How multi-channel audio streams (e.g., 6-channel Audient iD14) are routed into stereo L/R metering.
+public enum StereoChannelRouting: Hashable, Sendable, Identifiable {
+    /// Unity-gain (0 dB) sum of all stereo pairs: L = ch0 + ch2 + ..., R = ch1 + ch3 + ...
+    case allPairsUnity
+    /// Tap a single stereo pair starting at `leftIndex` (0 -> Out 1-2, 2 -> Out 3-4, 4 -> Out 5-6).
+    case stereoPair(leftIndex: Int)
+
+    public var id: String {
+        switch self {
+        case .allPairsUnity: return "all"
+        case .stereoPair(let idx): return "pair_\(idx)"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .allPairsUnity: return "All"
+        case .stereoPair(let idx): return "\(idx + 1)–\(idx + 2)"
+        }
+    }
+
+    public static func options(forChannelCount count: Int) -> [StereoChannelRouting] {
+        guard count > 2 else { return [.allPairsUnity] }
+        var opts: [StereoChannelRouting] = [.allPairsUnity]
+        var idx = 0
+        while idx + 1 < count {
+            opts.append(.stereoPair(leftIndex: idx))
+            idx += 2
+        }
+        return opts
+    }
+}
+
 /// Math & formatting helpers for audio metering.
 public enum AudioMeterMath {
     public static let floorDB: Double = -96.0

@@ -1,7 +1,7 @@
 import Foundation
 
 /// ITU-R BS.1770-4 two-stage K-weighting biquad filter (Direct Form II Transposed).
-/// Computes exact bilinear-transform coefficients for any sample rate.
+/// Matches ITU-R BS.1770-4 Table 2 / libebur128 / LUFSBar exact passband gain for any sample rate.
 public struct KWeightingFilter: Sendable {
     private struct Biquad: Sendable {
         let b0: Double, b1: Double, b2: Double
@@ -30,12 +30,12 @@ public struct KWeightingFilter: Sendable {
         let fs = max(8000.0, sampleRate)
 
         // Stage 1: Acoustic head-effect high-shelf pre-filter (+4 dB above ~1.68 kHz)
-        let f0Shelf = 1681.9744509555319
-        let gainDB = 3.99984385397
-        let qShelf = 0.7071752369554193
+        let f0Shelf = 1681.974450955533
+        let gainDB = 3.999843853973347
+        let qShelf = 0.7071752369554196
         let kShelf = tan(.pi * f0Shelf / fs)
         let vh = pow(10.0, gainDB / 20.0)
-        let vb = pow(vh, 0.499666774155)
+        let vb = pow(vh, 0.4996667741545416)
         let a0Shelf = 1.0 + kShelf / qShelf + kShelf * kShelf
 
         self.shelf = Biquad(
@@ -47,15 +47,16 @@ public struct KWeightingFilter: Sendable {
         )
 
         // Stage 2: RLB high-pass weighting filter (~38 Hz)
-        let f0HP = 38.13547087613982
-        let qHP = 0.5003270373253953
+        // Exact ITU-R BS.1770-4 Table 2 / libebur128 numerator [1.0, -2.0, 1.0] (not divided by a0HP)
+        let f0HP = 38.13547087602444
+        let qHP = 0.5003270373238773
         let kHP = tan(.pi * f0HP / fs)
         let a0HP = 1.0 + kHP / qHP + kHP * kHP
 
         self.highPass = Biquad(
-            b0: 1.0 / a0HP,
-            b1: -2.0 / a0HP,
-            b2: 1.0 / a0HP,
+            b0: 1.0,
+            b1: -2.0,
+            b2: 1.0,
             a1: 2.0 * (kHP * kHP - 1.0) / a0HP,
             a2: (1.0 - kHP / qHP + kHP * kHP) / a0HP
         )
@@ -72,15 +73,15 @@ public struct KWeightingFilter: Sendable {
     }
 }
 
-/// Realtime-safe, zero-allocation ITU-R BS.1770-4 stereo loudness analyzer.
-/// Measures Momentary (400 ms), Short-Term (3.0 s), and gated Integrated LUFS.
+/// Realtime-safe, zero-allocation ITU-R BS.1770-4 / EBU R128 stereo loudness analyzer.
+/// Matches LUFSBar's exact 0.05 LU histogram gating and 100 ms hop sub-block integration.
 public final class LUFSAnalyzer {
     public static let floorLUFS: Double = -96.0
     private static let absoluteGateLUFS: Double = -70.0
     private static let histogramMinLUFS: Double = -70.0
-    private static let histogramMaxLUFS: Double = 10.0
-    private static let histogramBinsPerLU: Double = 10.0 // 0.1 LU resolution
-    private static let histogramSize: Int = 800
+    private static let histogramMaxLUFS: Double = 12.0
+    private static let histogramResolution: Double = 0.05 // 0.05 LU per bin -> 1641 bins (matches LUFSBar)
+    private static let histogramSize: Int = Int(((12.0 - (-70.0)) / 0.05).rounded()) + 1
 
     private var filterL: KWeightingFilter
     private var filterR: KWeightingFilter
@@ -95,7 +96,7 @@ public final class LUFSAnalyzer {
     private var blockWriteIndex: Int = 0
     private var blocksFilled: Int = 0
 
-    // Fixed-memory histogram for zero-allocation ITU-R BS.1770-4 two-stage gated Integrated LUFS
+    // Fixed-memory 0.05 LU histogram for zero-allocation ITU-R BS.1770-4 two-stage gated Integrated LUFS
     private var histCounts = [UInt64](repeating: 0, count: histogramSize)
     private var histPowerSums = [Double](repeating: 0.0, count: histogramSize)
     private var totalGatedCandidates: UInt64 = 0
@@ -171,9 +172,8 @@ public final class LUFSAnalyzer {
         if blocksFilled >= 4 {
             let power400ms = averageRecentBlocks(4)
             let lufs400ms = Self.powerToLUFS(power400ms)
-            if lufs400ms > Self.absoluteGateLUFS {
-                let rawBin = Int(((lufs400ms - Self.histogramMinLUFS) * Self.histogramBinsPerLU).rounded(.down))
-                let bin = max(0, min(Self.histogramSize - 1, rawBin))
+            if lufs400ms > Self.absoluteGateLUFS && power400ms > 0 && power400ms.isFinite {
+                let bin = Self.binIndex(for: lufs400ms)
                 histCounts[bin] &+= 1
                 histPowerSums[bin] += power400ms
                 totalGatedCandidates &+= 1
@@ -192,8 +192,9 @@ public final class LUFSAnalyzer {
             momentary = Self.floorLUFS
         }
 
+        // Matches LUFSBar: starts showing Short-Term from the first 100ms block and grows up to 3.0s (30 blocks)
         let shortTerm: Double
-        if blocksFilled >= 4 {
+        if blocksFilled > 0 {
             shortTerm = Self.powerToLUFS(averageRecentBlocks(min(30, blocksFilled)))
         } else {
             shortTerm = Self.floorLUFS
@@ -222,17 +223,16 @@ public final class LUFSAnalyzer {
         let ungatedAvg = totalGatedPowerSum / Double(totalGatedCandidates)
         let relativeThreshold = Self.powerToLUFS(ungatedAvg) - 10.0
 
-        // Stage 2: average all blocks above relativeThreshold
-        let startBin = max(0, min(Self.histogramSize, Int(((relativeThreshold - Self.histogramMinLUFS) * Self.histogramBinsPerLU).rounded(.up))))
+        // Stage 2: average all blocks whose bin center exceeds relativeThreshold (matches LUFSBar)
+        let startBin = Self.binIndex(for: relativeThreshold)
         var gatedCount: UInt64 = 0
         var gatedSum = 0.0
-        if startBin < Self.histogramSize {
-            for b in startBin..<Self.histogramSize {
-                let c = histCounts[b]
-                if c > 0 {
-                    gatedCount &+= c
-                    gatedSum += histPowerSums[b]
-                }
+        for b in startBin..<Self.histogramSize {
+            let c = histCounts[b]
+            if c == 0 { continue }
+            if Self.lufsForBin(b) > relativeThreshold {
+                gatedCount &+= c
+                gatedSum += histPowerSums[b]
             }
         }
 
@@ -243,8 +243,20 @@ public final class LUFSAnalyzer {
     }
 
     @inline(__always)
+    private static func binIndex(for lufs: Double) -> Int {
+        let clamped = min(histogramMaxLUFS, max(histogramMinLUFS, lufs))
+        let idx = Int(((clamped - histogramMinLUFS) / histogramResolution).rounded(.down))
+        return min(histogramSize - 1, max(0, idx))
+    }
+
+    @inline(__always)
+    private static func lufsForBin(_ index: Int) -> Double {
+        histogramMinLUFS + (Double(index) + 0.5) * histogramResolution
+    }
+
+    @inline(__always)
     private static func powerToLUFS(_ power: Double) -> Double {
-        guard power > 1e-10 else { return floorLUFS }
+        guard power > 1e-12 else { return floorLUFS }
         return max(floorLUFS, -0.691 + 10.0 * log10(power))
     }
 }

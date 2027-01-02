@@ -59,6 +59,7 @@ private final class RealtimeProcessorBox: @unchecked Sendable {
 
     private struct ConfigState {
         var tapBufferIndex: Int?
+        var channelRouting: StereoChannelRouting = .allPairsUnity
         var jitterEstimator = AdaptiveJitterEstimator()
     }
     private let configLock = OSAllocatedUnfairLock(initialState: ConfigState(tapBufferIndex: nil))
@@ -87,6 +88,10 @@ private final class RealtimeProcessorBox: @unchecked Sendable {
 
     func setPeakHoldMode(_ mode: PeakHoldMode) {
         processorLock.withLock { $0.peakHoldMode = mode }
+    }
+
+    func setChannelRouting(_ routing: StereoChannelRouting) {
+        configLock.withLock { $0.channelRouting = routing }
     }
 
     func resetAll() {
@@ -197,9 +202,9 @@ private final class RealtimeProcessorBox: @unchecked Sendable {
     /// Zero heap allocations and ZERO dropped buffers from UI lock contention.
     func processBufferList(_ bufferListPointer: UnsafePointer<AudioBufferList>) {
         let now = CACurrentMediaTime()
-        let targetIdx = configLock.withLock { state -> Int? in
+        let (targetIdx, routing) = configLock.withLock { state -> (Int?, StereoChannelRouting) in
             state.jitterEstimator.recordArrival(at: now)
-            return state.tapBufferIndex
+            return (state.tapBufferIndex, state.channelRouting)
         }
         let bufferList = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: bufferListPointer))
         guard !bufferList.isEmpty else { return }
@@ -211,7 +216,12 @@ private final class RealtimeProcessorBox: @unchecked Sendable {
             let totalFloats = Int(buf.mDataByteSize) / MemoryLayout<Float>.size
             let frameCount = totalFloats / channels
             guard frameCount > 0 else { return }
-            ringBuffer.writeInterleaved(mData.assumingMemoryBound(to: Float.self), frameCount: frameCount, strideChannels: channels)
+            ringBuffer.writeInterleaved(
+                mData.assumingMemoryBound(to: Float.self),
+                frameCount: frameCount,
+                strideChannels: channels,
+                routing: routing
+            )
             return
         }
 
@@ -222,7 +232,12 @@ private final class RealtimeProcessorBox: @unchecked Sendable {
             let totalFloats = Int(buf.mDataByteSize) / MemoryLayout<Float>.size
             let frameCount = totalFloats / channels
             guard frameCount > 0 else { return }
-            ringBuffer.writeInterleaved(mData.assumingMemoryBound(to: Float.self), frameCount: frameCount, strideChannels: channels)
+            ringBuffer.writeInterleaved(
+                mData.assumingMemoryBound(to: Float.self),
+                frameCount: frameCount,
+                strideChannels: channels,
+                routing: routing
+            )
             return
         }
 
@@ -239,7 +254,12 @@ private final class RealtimeProcessorBox: @unchecked Sendable {
             let totalFloats = Int(buf.mDataByteSize) / MemoryLayout<Float>.size
             let frameCount = totalFloats / channels
             guard frameCount > 0 else { return }
-            ringBuffer.writeInterleaved(mData.assumingMemoryBound(to: Float.self), frameCount: frameCount, strideChannels: channels)
+            ringBuffer.writeInterleaved(
+                mData.assumingMemoryBound(to: Float.self),
+                frameCount: frameCount,
+                strideChannels: channels,
+                routing: routing
+            )
             return
         }
 
@@ -250,13 +270,28 @@ private final class RealtimeProcessorBox: @unchecked Sendable {
         guard frames0 > 0 else { return }
         let p0 = d0.assumingMemoryBound(to: Float.self)
 
-        if bufferList.count >= 2, let d1 = bufferList[1].mData, bufferList[1].mDataByteSize > 0 {
-            let frames1 = Int(buf0.mDataByteSize) / MemoryLayout<Float>.size
-            let framesR = Int(bufferList[1].mDataByteSize) / MemoryLayout<Float>.size
-            let frameCount = min(frames1, framesR)
-            guard frameCount > 0 else { return }
-            let p1 = d1.assumingMemoryBound(to: Float.self)
-            ringBuffer.writePlanar(left: p0, right: p1, frameCount: frameCount)
+        if bufferList.count >= 2 {
+            let pairLeft: Int
+            switch routing {
+            case .allPairsUnity:
+                pairLeft = 0
+            case .stereoPair(let leftIdx):
+                pairLeft = (leftIdx + 1 < bufferList.count) ? leftIdx : 0
+            }
+            if let dL = bufferList[pairLeft].mData,
+               let dR = bufferList[pairLeft + 1].mData,
+               bufferList[pairLeft].mDataByteSize > 0,
+               bufferList[pairLeft + 1].mDataByteSize > 0 {
+                let framesL = Int(bufferList[pairLeft].mDataByteSize) / MemoryLayout<Float>.size
+                let framesR = Int(bufferList[pairLeft + 1].mDataByteSize) / MemoryLayout<Float>.size
+                let frameCount = min(framesL, framesR)
+                guard frameCount > 0 else { return }
+                ringBuffer.writePlanar(
+                    left: dL.assumingMemoryBound(to: Float.self),
+                    right: dR.assumingMemoryBound(to: Float.self),
+                    frameCount: frameCount
+                )
+            }
         } else {
             ringBuffer.writePlanar(left: p0, right: p0, frameCount: frames0)
         }
@@ -381,6 +416,10 @@ final class AudioCaptureEngine {
         processorBox.setPeakHoldMode(mode)
     }
 
+    func setChannelRouting(_ routing: StereoChannelRouting) {
+        processorBox.setChannelRouting(routing)
+    }
+
     func resetAll() {
         processorBox.resetAll()
     }
@@ -503,14 +542,38 @@ final class AudioCaptureEngine {
 
     @available(macOS 14.2, *)
     private func startSystemAudioTap() {
-        let tapDescription = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
+        // Match LUFSBar: on multi-channel output interfaces (e.g. Audient iD14 with 6 output channels),
+        // `stereoGlobalTapButExcludeProcesses` applies CoreAudio's multi-channel downmix attenuation (~-6 dB).
+        // Tapping the output device's native stream directly (`excludingProcesses:deviceUID:stream:`)
+        // preserves exact 0.0 dB unity gain on every output channel!
+        let outputDeviceID = Self.defaultOutputDeviceID()
+        let outputUID = outputDeviceID.flatMap { Self.deviceUID($0) }
+        let outputStreamChannels = outputDeviceID.flatMap { Self.deviceOutputStream0ChannelCount($0) } ?? 2
+
+        let tapDescription: CATapDescription
+        if let uid = outputUID, outputStreamChannels > 2 {
+            tapDescription = CATapDescription(excludingProcesses: [], deviceUID: uid, stream: 0)
+        } else {
+            tapDescription = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
+        }
         tapDescription.uuid = UUID()
         tapDescription.name = "WaveMeter System Audio Tap"
         tapDescription.muteBehavior = .unmuted
         tapDescription.isPrivate = true
 
         var createdTapID: AudioObjectID = kAudioObjectUnknown
-        let tapStatus = AudioHardwareCreateProcessTap(tapDescription, &createdTapID)
+        var tapStatus = AudioHardwareCreateProcessTap(tapDescription, &createdTapID)
+
+        // Graceful fallback to global stereo tap if device-stream tap fails on a virtual/unusual device
+        if (tapStatus != noErr || createdTapID == kAudioObjectUnknown), outputStreamChannels > 2 {
+            let fallbackTap = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
+            fallbackTap.uuid = tapDescription.uuid
+            fallbackTap.name = "WaveMeter System Audio Tap"
+            fallbackTap.muteBehavior = .unmuted
+            fallbackTap.isPrivate = true
+            tapStatus = AudioHardwareCreateProcessTap(fallbackTap, &createdTapID)
+        }
+
         guard tapStatus == noErr, createdTapID != kAudioObjectUnknown else {
             if tapStatus == -66748 || tapStatus == kAudioHardwareNotReadyError || tapStatus == kAudioHardwareIllegalOperationError {
                 onStatusChange?(.permissionDenied("Izinkan \"System Audio Recording\" untuk WaveMeter di System Settings → Privacy & Security."))
@@ -530,7 +593,7 @@ final class AudioCaptureEngine {
         )
         let fmtStatus = AudioObjectGetPropertyData(createdTapID, &formatAddress, 0, nil, &formatSize, &streamFormat)
         let tapSampleRate = (fmtStatus == noErr && streamFormat.mSampleRate > 0) ? streamFormat.mSampleRate : 48000.0
-        let tapChannels = (fmtStatus == noErr && streamFormat.mChannelsPerFrame > 0) ? Int(streamFormat.mChannelsPerFrame) : 2
+        let tapChannels = (fmtStatus == noErr && streamFormat.mChannelsPerFrame > 0) ? Int(streamFormat.mChannelsPerFrame) : max(2, outputStreamChannels)
 
         let aggregateUID = "com.local.wavemeter.aggregate.\(UUID().uuidString)"
         // Disable ASRC drift compensation on the single-clock tap-only aggregate device
@@ -561,10 +624,10 @@ final class AudioCaptureEngine {
                     kAudioSubTapUIDKey: tapDescription.uuid.uuidString
                 ]
             ]
-            if let outputUID = Self.defaultOutputDeviceUID() {
-                fallbackDesc[kAudioAggregateDeviceMainSubDeviceKey] = outputUID
+            if let uid = outputUID {
+                fallbackDesc[kAudioAggregateDeviceMainSubDeviceKey] = uid
                 fallbackDesc[kAudioAggregateDeviceSubDeviceListKey] = [
-                    [kAudioSubDeviceUIDKey: outputUID]
+                    [kAudioSubDeviceUIDKey: uid]
                 ]
             }
             aggStatus = AudioHardwareCreateAggregateDevice(fallbackDesc as CFDictionary, &createdAggID)
@@ -738,7 +801,7 @@ final class AudioCaptureEngine {
 
     // MARK: - CoreAudio Query Helpers
 
-    private static func defaultOutputDeviceUID() -> String? {
+    private static func defaultOutputDeviceID() -> AudioDeviceID? {
         var deviceID: AudioDeviceID = kAudioObjectUnknown
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
         var address = AudioObjectPropertyAddress(
@@ -748,7 +811,43 @@ final class AudioCaptureEngine {
         )
         let status = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &deviceID)
         guard status == noErr, deviceID != kAudioObjectUnknown else { return nil }
+        return deviceID
+    }
+
+    private static func defaultOutputDeviceUID() -> String? {
+        guard let deviceID = defaultOutputDeviceID() else { return nil }
         return deviceUID(deviceID)
+    }
+
+    private static func deviceOutputStream0ChannelCount(_ deviceID: AudioDeviceID) -> Int? {
+        var streamsAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreams,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var streamsSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceID, &streamsAddr, 0, nil, &streamsSize) == noErr,
+              streamsSize >= UInt32(MemoryLayout<AudioStreamID>.size) else {
+            return nil
+        }
+        let count = Int(streamsSize) / MemoryLayout<AudioStreamID>.size
+        var streams = [AudioStreamID](repeating: kAudioObjectUnknown, count: count)
+        guard AudioObjectGetPropertyData(deviceID, &streamsAddr, 0, nil, &streamsSize, &streams) == noErr,
+              let firstStream = streams.first, firstStream != kAudioObjectUnknown else {
+            return nil
+        }
+        var format = AudioStreamBasicDescription()
+        var formatSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        var fmtAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioStreamPropertyVirtualFormat,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectGetPropertyData(firstStream, &fmtAddr, 0, nil, &formatSize, &format) == noErr,
+              format.mChannelsPerFrame > 0 else {
+            return nil
+        }
+        return Int(format.mChannelsPerFrame)
     }
 
     private static func deviceUID(_ deviceID: AudioDeviceID) -> String? {

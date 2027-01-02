@@ -199,6 +199,16 @@ struct ContentView: View {
                 .buttonStyle(.plain)
                 .help("Toggle Peak Hold: 2 detik atau Infinite")
 
+                if viewModel.activeChannels > 2 {
+                    compactChipGroup(
+                        items: viewModel.availableChannelRoutings,
+                        selected: viewModel.channelRouting,
+                        label: { $0.shortLabel },
+                        onSelect: { viewModel.channelRouting = $0 }
+                    )
+                    .help("Routing pasangan channel output pada audio interface multi-channel (0 dB unity)")
+                }
+
                 Spacer(minLength: 4)
 
                 HStack(spacing: 5) {

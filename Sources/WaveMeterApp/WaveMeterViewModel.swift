@@ -138,6 +138,9 @@ final class WaveMeterViewModel: NSObject, ObservableObject {
     @Published var peakHoldMode: PeakHoldMode = .twoSeconds {
         didSet { engine.setPeakHoldMode(peakHoldMode) }
     }
+    @Published var channelRouting: StereoChannelRouting = .allPairsUnity {
+        didSet { engine.setChannelRouting(channelRouting) }
+    }
     @Published var theme: MeterTheme = .studioEmerald
     @Published var isFrozen: Bool = false {
         didSet { updateRenderScheduling() }
@@ -166,13 +169,29 @@ final class WaveMeterViewModel: NSObject, ObservableObject {
     private var lastObservedAudioHead: Double = 0.0
     private var audioStallFrames: Int = 0
 
+    var activeChannels: Int {
+        if case .running(_, let ch) = status { return ch }
+        return 2
+    }
+
+    var availableChannelRoutings: [StereoChannelRouting] {
+        StereoChannelRouting.options(forChannelCount: activeChannels)
+    }
+
     override init() {
         super.init()
         availableSources = engine.availableSources()
 
         engine.onStatusChange = { [weak self] newStatus in
             DispatchQueue.main.async {
-                self?.status = newStatus
+                guard let self else { return }
+                self.status = newStatus
+                if case .running(_, let ch) = newStatus {
+                    let valid = StereoChannelRouting.options(forChannelCount: ch)
+                    if !valid.contains(self.channelRouting) {
+                        self.channelRouting = .allPairsUnity
+                    }
+                }
             }
         }
 
